@@ -118,7 +118,7 @@ def register() -> None:
 def _norm_rope_or_stock(self, x: torch.Tensor, norm, positions: torch.Tensor) -> torch.Tensor:
     """x [T, H, D] bf16 -> norm then rope on our kernel (1-D positions, or [3, T] MRoPE with the module's section
     rule); stock's apply_qsa_rope after our norm when the rope does not fit, stock throughout when the norm does not."""
-    from vllm.models.qwen4_exp.amd.indexer_qsa import apply_qsa_rope
+    from vllm.models.qwen4_exp.amd.qsa_indexer import apply_qsa_rope
     re = self.rotary_emb
     w, eps = norm.weight, norm.variance_epsilon
     if not _fits(x, w):
@@ -148,7 +148,7 @@ def _project_qk(self, hidden_states: torch.Tensor, positions: torch.Tensor):
     nq, nk, D = self.index_n_heads, self.index_kv_heads, self.index_head_dim
     q_raw = qk[:, : nq * D].view(T, nq, D)               # strided view of the projection row: no copy
     token_k = qk[:, nq * D:]
-    q = _norm_rope_or_stock(self, q_raw, self.q_layernorm, positions)
+    q = _norm_rope_or_stock(self, q_raw, self.q_layernorm, positions).to(self.indexer_dtype)
     return q, token_k.reshape(-1, 1, D)
 
 

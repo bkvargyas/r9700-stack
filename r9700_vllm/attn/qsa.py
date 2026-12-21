@@ -2,7 +2,7 @@
 ``qsa_sparse_paged_attention``.
 
 Installed per layer by the model subclasses (models/qwen4_exp.py): each ``Qwen4ExpQSAAttention``'s impl gets our
-``forward_qsa`` bound on the instance after construction (no class patching). R9K_QSA=stock keeps vLLM's kernel.
+``forward`` bound on the instance after construction (no class patching). R9K_QSA=stock keeps vLLM's kernel.
 
 Pipeline per call (all on the current stream, no host sync, cudagraph-safe):
   1. r9k_qsa_bitmap: each row's expanded token list -> a bitmap over 4-token groups + the row's position
@@ -118,12 +118,10 @@ def sparse_attention(q, key_cache, value_cache, logical_indices, block_table, to
     return out
 
 
-def _forward_qsa(self, layer, query, key, value, kv_cache, attn_metadata, output, token_to_req,
-                 output_scale=None, output_block_scale=None):
-    """Drop-in for Qwen4ExpQSAFlashAttentionImpl.forward_qsa: the stock checks and zeroing, our kernels."""
-    del key, value
-    if output_scale is not None or output_block_scale is not None:
-        raise NotImplementedError("QSA does not support fused output quantization")
+def _forward(self, layer, query, kv_cache, attn_metadata, output, *, token_to_req):
+    """Drop-in for Qwen4ExpQSAImpl.forward on a BF16 cache: the stock checks and zeroing, our kernels. The main
+    QSA metadata carries only the block table; seq_lens / query_start_loc come from the raw indexer cache's
+    metadata, built from the same CommonAttentionMetadata."""
     num_tokens = attn_metadata.num_actual_tokens
     output.zero_()
     if num_tokens == 0:
@@ -131,20 +129,22 @@ def _forward_qsa(self, layer, query, key, value, kv_cache, attn_metadata, output
     topk_buffer = getattr(layer, "topk_indices_buffer", None)
     if topk_buffer is None:
         raise RuntimeError("QSA owner did not provide its top-k buffer")
+    from vllm.forward_context import get_forward_context
     from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
     key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
     key_cache = canonicalize_singleton_dim_strides(key_cache)
     value_cache = canonicalize_singleton_dim_strides(value_cache)
     if key_cache.dtype != torch.bfloat16 or query.dtype != torch.bfloat16:
         raise NotImplementedError("Qwen4Exp QSA requires BF16 Q/K/V")
+    md = get_forward_context().attn_metadata
+    imd = (md[0] if isinstance(md, list) else md)[layer.indexer.raw_key_cache.prefix]
     sparse_attention(query[:num_tokens], key_cache, value_cache, topk_buffer[:num_tokens], attn_metadata.block_table,
-                     token_to_req[:num_tokens], attn_metadata.query_start_loc, attn_metadata.seq_lens,
-                     output[:num_tokens])
+                     token_to_req[:num_tokens], imd.query_start_loc, imd.seq_lens, output[:num_tokens])
     return output
 
 
 def install(model: torch.nn.Module) -> int:
-    """Bind our forward_qsa on every QSA impl under `model` (and our indexer scoring, qsa_score.py; independent
+    """Bind our forward on every QSA impl under `model` (and our indexer scoring, qsa_score.py; independent
     knob R9K_QSA_SCORE). Returns how many attention layers were switched."""
     from . import indexer_glue, qsa_score
     qsa_score.install_indexers(model)
@@ -155,8 +155,10 @@ def install(model: torch.nn.Module) -> int:
     fuse = os.environ.get("R9K_FUSED_QKROPE", "1") == "1"
     for mod in model.modules():
         impl = getattr(mod, "impl", None)
-        if impl is not None and type(impl).__name__ == "Qwen4ExpQSAFlashAttentionImpl":
-            impl.forward_qsa = types.MethodType(_forward_qsa, impl)
+        # BF16 cache only: fp8 / Octave caches keep stock's kernels
+        if impl is not None and type(impl).__name__ == "Qwen4ExpQSAImpl" and \
+                impl.kv_cache_dtype in ("auto", "bfloat16"):
+            impl.forward = types.MethodType(_forward, impl)
             n += 1
             # Stock gates its fused Triton QK-RMSNorm + MRoPE + gate kernel on current_platform.is_cuda() and
             # otherwise runs GemmaRMSNorm x2 + the rotary module eagerly (~30 launches per layer at decode). The

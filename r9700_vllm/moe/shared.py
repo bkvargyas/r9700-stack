@@ -90,9 +90,11 @@ def install(model: torch.nn.Module) -> int:
     if os.environ.get("R9K_SHARED_EXPERT", "r9k") != "r9k" or not available():
         return 0
     register()
+    # the class Qwen3NextSparseMoeBlock builds its shared expert from (Flash-Next and Qwen3.5 blocks derive from it)
+    from vllm.model_executor.models.qwen3_next import Qwen3NextMLP
     n = 0
     for name, mod in model.named_modules():
-        if type(mod).__name__ not in ("Qwen3NextMLP", "Qwen2MoeMLP") or getattr(mod, "_r9k_shared", False):
+        if not isinstance(mod, Qwen3NextMLP) or getattr(mod, "_r9k_shared", False):
             continue
         eg = getattr(mod, "expert_gate", None)
         w = getattr(eg, "weight", None) if eg is not None else None

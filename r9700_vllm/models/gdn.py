@@ -31,7 +31,6 @@ the Triton one). Longer steps keep the chunked form: token by token costs the GP
 more than the chunked kernels, so past ~240 tokens (Flash-Next TP4) to ~440 (the 27B) the step is GPU-bound and
 the chunked form wins again.
 """
-from __future__ import annotations
 
 import ctypes
 import os
@@ -283,7 +282,7 @@ def onepage_from_config(vllm_config) -> bool:
     spec = int(vllm_config.num_speculative_tokens or 0)
     if spec <= 0 or spec + 1 > MAX_SPEC_TOKENS:
         return False
-    return vllm_config.cache_config.mamba_cache_mode == "none"
+    return not vllm_config.cache_config.enable_prefix_caching
 
 
 def onepage_record_shapes(vllm_config):
@@ -693,9 +692,12 @@ def register_ops() -> None:
     global _OPS_DONE
     if _OPS_DONE:
         return
+    from vllm.compilation.breakable_cudagraph import eager_break_during_capture
     from ..ops import _LIB
-    direct_register_custom_op("gdn_core", gdn_core, mutates_args=["out"], fake_impl=_gdn_core_fake,
-                              target_lib=_LIB)
+    # Under breakable CUDA graphs (vLLM's default for Qwen3.5 on ROCm, no torch.compile) the split list above is
+    # unused; the op itself must end the graph segment, as stock's qwen_gdn_attention_core does.
+    direct_register_custom_op("gdn_core", eager_break_during_capture(gdn_core), mutates_args=["out"],
+                              fake_impl=_gdn_core_fake, target_lib=_LIB)
     _OPS_DONE = True
 
 
@@ -803,10 +805,9 @@ class R9kQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         spec = int(cfg.num_speculative_tokens or 0)
         if not onepage_from_config(cfg):
             if ONEPAGE and FUSED and onepage_available() and 0 < spec < MAX_SPEC_TOKENS \
-                    and cfg.cache_config.mamba_cache_mode != "none":
-                logger.warning_once("r9700: one state page per request needs mamba cache mode 'none' (prefix "
-                                    "caching off, PREFIX_CACHE=0); mode is %r, keeping vLLM's %d state pages per "
-                                    "request", cfg.cache_config.mamba_cache_mode, spec + 1)
+                    and cfg.cache_config.enable_prefix_caching:
+                logger.warning_once("r9700: one state page per request needs prefix caching off (PREFIX_CACHE=0); "
+                                    "keeping vLLM's %d state pages per request", spec + 1)
             return False
         self._r9k_record = onepage_record_shapes(cfg)
         logger.info_once("r9700: GDN state: one page per request under speculative decoding (vLLM: %d); the page "
@@ -826,6 +827,7 @@ class R9kQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
         """Stock's page splitting (MambaBase.bind_kv_cache) over the full state list."""
         from math import prod
+        from vllm.utils.math_utils import round_up
         from vllm.utils.torch_utils import get_dtype_size
         shapes, dtypes = self._r9k_full_states()
         pages = kv_cache.squeeze(dim=(1, 2))
@@ -833,30 +835,34 @@ class R9kQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         for shape, dtype in zip(shapes, dtypes):
             nbytes = prod(shape) * get_dtype_size(dtype)
             states.append(pages[:, offset: offset + nbytes].view(dtype).view(-1, *shape))
-            offset += nbytes
+            offset += round_up(nbytes, self.state_alignment)
         self.kv_cache = tuple(states)
 
-    def get_kv_cache_spec(self, vllm_config):
-        """Stock's spec with the record appended and no speculative pages. The model class already sized vLLM's
-        padded mamba page for the record (get_mamba_state_shape_from_config); if a model class without that
-        override is in use, grow the page here as a whole multiple of the attention page (vLLM then scales the
-        attention block size by that ratio: unify_kv_cache_spec_page_size)."""
+    def get_kv_cache_config(self, vllm_config):
+        """Stock's layer config with the record appended to the spec and no speculative pages in the manager. The
+        model class already sized vLLM's padded mamba page for the record (get_mamba_state_shape_from_config); if a
+        model class without that override is in use, grow the page here as a whole multiple of the attention page
+        (vLLM then scales the attention block size by that ratio: unify_kv_cache_spec_page_size)."""
         import dataclasses
         from math import prod
+        from vllm.utils.math_utils import round_up
         from vllm.utils.torch_utils import get_dtype_size
-        spec = super().get_kv_cache_spec(vllm_config)
-        if not _onepage(self) or spec is None:
-            return spec
+        cfg = super().get_kv_cache_config(vllm_config)
+        if not _onepage(self) or cfg is None:
+            return cfg
+        spec = cfg.spec
         shapes, dtypes = self._r9k_full_states()
-        content = sum(prod(sh) * get_dtype_size(dt) for sh, dt in zip(shapes, dtypes))
+        content = sum(round_up(prod(sh) * get_dtype_size(dt), spec.state_alignment) for sh, dt in zip(shapes, dtypes))
         padded = spec.page_size_padded
         if padded is not None and content > padded:
             padded = (content + padded - 1) // padded * padded
             logger.warning_once("r9700: GDN page %d -> %d bytes for the one-page record (the model class did not "
                                 "size it; attention block size follows); states %s", spec.page_size_padded, padded,
                                 str([tuple(sh) for sh in shapes]))
-        return dataclasses.replace(spec, shapes=shapes, dtypes=dtypes, num_speculative_blocks=0,
-                                   page_size_padded=padded)
+        spec = dataclasses.replace(spec, shapes=shapes, dtypes=dtypes, page_size_padded=padded)
+        manager = dataclasses.replace(cfg.manager_config,
+                                      params=dataclasses.replace(cfg.manager_config.params, num_speculative_blocks=0))
+        return dataclasses.replace(cfg, manager_config=manager, spec=spec)
 
     def get_attn_backend(self):
         if _onepage(self):
@@ -871,7 +877,8 @@ class R9kQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                  "conv act": self.activation in ("silu", "swish"), "norm group": self.norm.group_size is None,
                  "norm before gate": bool(self.norm.norm_before_gate),
                  "gate act": self.norm.activation in ("silu", "swish", "sigmoid"),
-                 "ba tp": not self.disable_tp_for_ba_proj}
+                 "ba tp": not self.disable_tp_for_ba_proj,
+                 "beta scale 1": self.beta_scale == 1.0}
         if all(conds.values()):
             return True
         logger.warning_once("r9700: GDN MTP decode core skipped for %s (failed: %s)", self.prefix,

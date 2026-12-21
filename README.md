@@ -9,7 +9,7 @@ no re-quantised weights: everything loads at runtime through vLLM's own extensio
 underneath it.
 
 [![Release](https://img.shields.io/github/v/release/bkvargyas/r9700-stack?label=release&color=2ea043)](https://github.com/bkvargyas/r9700-stack/releases/latest)
-![vLLM 0.33.0](https://img.shields.io/badge/vLLM-0.33.0%2C%20stock%20ROCm%2010%20image-blue)
+![vLLM 0.35.0](https://img.shields.io/badge/vLLM-0.35.0%2C%20stock%20ROCm%2010.1%20image-blue)
 ![ROCm 10](https://img.shields.io/badge/ROCm-10.0%2C%20stock-red)
 ![Cards](https://img.shields.io/badge/Radeon%20AI%20PRO%20R9700-2%20%7C%204%20%7C%208%20cards-orange)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-lightgrey)](LICENSE)
@@ -80,7 +80,7 @@ prompts, decode flat to 28k of context. How each number was produced, and what w
 ## How it fits together
 
 ```
-OpenAI-compatible clients ──▶ stock vLLM (ROCm 10 image, v0.33.0) ──▶ model classes, attention backends, quant methods
+OpenAI-compatible clients ──▶ stock vLLM (ROCm 10.1 image, v0.35.0) ──▶ model classes, attention backends, quant methods
                                        │                                   registered by r9700_vllm at import
                                        ├──▶ libr9k.so (HIP) + Triton kernels      the decode / prefill / MoE / collective kernels
                                        ├──▶ exllamav3's gfx1201 extension         EXL3 trellis GEMV / GEMM (built into the image)
@@ -106,7 +106,7 @@ checkpoint's two Engram shards and tokenizer (`serve/ds41-exl3.sh`'s header has 
 docker build -t r9700/vllm:dev docker/
 ```
 
-The pin (`vllm/vllm-openai-rocm:v0.33.0-rocm100`: vLLM 0.33.0, torch 2.13) is in `docker/Dockerfile`; `--build-arg BASE=` picks another image or nightly.
+The pin (`vllm/vllm-openai-rocm:v0.35.0-rocm101`: vLLM 0.35.0, torch 2.13) is in `docker/Dockerfile`; `--build-arg BASE=` picks another image or nightly.
 
 **2. Serve.** Each script carries the measured defaults with the reason next to every knob:
 

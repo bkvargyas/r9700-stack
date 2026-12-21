@@ -124,13 +124,6 @@ else:
     # the 2026-10 nightlies renamed the PLE embedding (Qwen4ExpPLELayer); the int6 PLE scope has no target there
     check("int6 PLE scope: no PLEVocabParallelEmbedding on this nightly (section skipped)", True)
 
-# --- the one remaining monkeypatch: target still exists and is ours ------------------------------------------
-from vllm.v1.spec_decode import llm_base_proposer as lbp
-src = open(lbp.__file__).read()
-check("MTP allowlist target: SpecDecodeBaseProposer.allowed_attn_types still exists", "allowed_attn_types" in src)
-check("MTP allowlist patch installed", getattr(lbp.SpecDecodeBaseProposer.__init__, "__r9k_patch__", None) == "mtp_allowlist")
-check("MTP allowlist still needed (else retire the patch)", "QSAForwardMetadata" not in src)
-
 # --- MLA prefill on gfx1201: the platform answers "none valid"; the sparse layer must still fall back ---------
 import inspect
 from vllm.model_executor.layers.attention import mla_attention as _mla
@@ -188,6 +181,79 @@ check("stock dense MXFP4 scheme exposes .kernel", "kernel" in CompressedTensorsW
 check("R9kMxfp4MoEMethod subclasses stock MoE method", issubclass(R9kMxfp4MoEMethod, CompressedTensorsW4A4Mxfp4MoEMethod))
 check("stock MoE pwal still builds via make_mxfp4_moe_kernel",
       "make_mxfp4_moe_kernel" in open(sys.modules[CompressedTensorsW4A4Mxfp4MoEMethod.__module__].__file__).read())
+
+# --- methods and functions we rebind on stock objects: ours must take what stock's callers pass --------------------
+# (instance rebinding via types.MethodType and module attribute swaps are invisible to subclass checks; a pin bump
+# that adds or renames a parameter fails here instead of at the first forward)
+import importlib
+
+
+def _accepts(stock, ours):
+    """Every parameter of `stock` is accepted by `ours` (by name, or via **kwargs), and `ours` requires nothing
+    that `stock` does not have."""
+    sp, op = inspect.signature(stock).parameters, inspect.signature(ours).parameters
+    var_kw = any(p.kind is p.VAR_KEYWORD for p in op.values())
+    missing = [n for n, p in sp.items() if p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD) and n not in op
+               and not var_kw]
+    extra = [n for n, p in op.items() if p.default is p.empty and p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)
+             and n not in sp]
+    return not missing and not extra, f"stock has {missing} we lack; we require {extra}"
+
+
+_REBOUND = [
+    ("vllm.models.qwen4_exp.amd.qsa", "Qwen4ExpQSAImpl.forward", "r9700_vllm.attn.qsa", "_forward"),
+    ("vllm.models.qwen4_exp.amd.qsa_indexer", "QSAIndexer._select", "r9700_vllm.attn.qsa_score", "_select"),
+    ("vllm.models.qwen4_exp.amd.qsa_indexer", "QSAIndexer.project_qk", "r9700_vllm.attn.indexer_glue", "_project_qk"),
+    ("vllm.models.qwen4_exp.amd.qsa_indexer", "QSAIndexer.normalize_compressed_keys", "r9700_vllm.attn.indexer_glue",
+     "_normalize_compressed_keys"),
+    ("vllm.models.qwen4_exp.amd.hyperconnection", "GatedResidual.mix", "r9700_vllm.hc", "_mix"),
+    ("vllm.models.qwen4_exp.amd.hyperconnection", "GatedResidual.combine_and_mix", "r9700_vllm.hc", "_combine_and_mix"),
+    ("vllm.models.qwen4_exp.amd.model", "Qwen4ExpDecoderLayer.forward", "r9700_vllm.comm.pipe", "_forward"),
+    ("vllm.model_executor.layers.fused_moe.runner.moe_runner", "MoERunner.forward", "r9700_vllm.moe.fold", "_forward"),
+    ("vllm.model_executor.layers.fused_moe.runner.moe_runner", "MoERunner.forward", "r9700_vllm.moe.exl3_combine",
+     "_forward"),
+    ("vllm.model_executor.layers.fused_moe.modular_kernel", "FusedMoEKernelModularImpl._fused_experts",
+     "r9700_vllm.moe.fold", "_fused_experts_alias"),
+    ("vllm.model_executor.models.qwen3_next", "Qwen3NextMLP.forward", "r9700_vllm.moe.shared", "_forward"),
+    ("vllm.model_executor.layers.linear", "ReplicatedLinear.forward", "r9700_vllm.router", "_forward"),
+    ("vllm.model_executor.layers.fused_moe.router.gate_linear", "GateLinear.forward", "r9700_vllm.router", "_forward"),
+    ("vllm.v1.attention.ops.rocm_aiter_mla_sparse", "rocm_sparse_attn_decode", "r9700_vllm.attn.dsv4_decode",
+     "rocm_sparse_attn_decode"),
+    ("vllm.v1.attention.ops.rocm_aiter_mla_sparse", "rocm_sparse_attn_decode_bf16", "r9700_vllm.attn.dsv4_decode",
+     "rocm_sparse_attn_decode_bf16"),
+]
+for smod, sname, omod, oname in _REBOUND:
+    try:
+        stock = importlib.import_module(smod)
+        for part in sname.split("."):
+            stock = getattr(stock, part)
+        ours = getattr(importlib.import_module(omod), oname)
+        good, why = _accepts(stock, ours)
+        check(f"rebind {sname} <- {omod.split('.', 1)[1]}.{oname}", good, why)
+    except (ImportError, AttributeError) as e:
+        check(f"rebind target {smod}.{sname} exists", False, e)
+
+# --- stock APIs the GDN layer and QSA hook are written against -----------------------------------------------------
+from vllm.config import CacheConfig
+from vllm.model_executor.layers.mamba.abstract import MambaBase
+from vllm.models.qwen4_exp.common.qsa_indexer import QSAIndexerMetadata
+check("CacheConfig.enable_prefix_caching decides the mamba mode (no mamba_cache_mode)",
+      "enable_prefix_caching" in CacheConfig.__dataclass_fields__
+      and "mamba_cache_mode" not in CacheConfig.__dataclass_fields__)
+check("MambaBase.get_kv_cache_config is the layer's KV hook (one-page GDN override)",
+      hasattr(MambaBase, "get_kv_cache_config") and not hasattr(MambaBase, "get_kv_cache_spec"))
+check("QSA indexer metadata carries seq_lens / query_start_loc (read by our QSA forward)",
+      {"seq_lens", "query_start_loc"} <= set(QSAIndexerMetadata.__dataclass_fields__))
+import vllm.models.qwen3_5 as q35
+from r9700_vllm.models.qwen3_5 import R9kQwen3_5ForConditionalGeneration
+check("27B class extends the model vLLM dispatches to on this platform (ROCm: the eager AMD model)",
+      issubclass(R9kQwen3_5ForConditionalGeneration, q35.Qwen3_5ForConditionalGeneration))
+from r9700_vllm.models import gdn
+try:
+    gdn.register_ops()      # through eager_break_during_capture, so torch must resolve the op's annotations
+    check("r9700::gdn_core registers as a breakable-graph break point", hasattr(torch.ops.r9700, "gdn_core"))
+except Exception as e:
+    check("r9700::gdn_core registers as a breakable-graph break point", False, e)
 
 print("ALL OK" if ok else "FAILURES")
 sys.exit(0 if ok else 1)

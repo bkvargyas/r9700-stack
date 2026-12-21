@@ -223,11 +223,6 @@ def route(x: torch.Tensor, gate_w: torch.Tensor, bias: torch.Tensor, topk: int, 
 # construction (the classes are patched before the model is built), so a layer whose shapes do not fit keeps stock's
 # path, and any call outside the decode widths (prefill) runs stock's ops unchanged.
 
-def _padding_mask(M: int):
-    from vllm.model_executor.layers.fused_moe.router import fused_topk_bias_router as R
-    return R._get_padding_mask(M)
-
-
 class _RouteHook:
     """R9K_DSV41_ROUTE=r9k: ffn_norm + gate GEMV + sqrt-softplus top-k + renormalize + scaling in one launch
     (r9k_dsv4_sk). ffn_norm's forward returns the normalized rows the kernel wrote and leaves the routing on this
@@ -306,10 +301,11 @@ class _RouteHook:
             if self.shared_on is None and not torch.cuda.is_current_stream_capturing():
                 self.shared_on = self.shared_ok()       # weights exist only after loading
             sw = self.shared.gate_up_proj.weight if self.shared_on else None
+            from vllm.model_executor.layers.fused_moe.router.base_router import get_moe_padding_mask
             tw, ti, xn, _, act = route(x, self.gate.weight, r.e_score_correction_bias.data, r.top_k,
                                        bool(r.renormalize), float(r.routed_scaling_factor), bias_vl=bvl,
                                        input_ids=ids[:M] if ids is not None else None, sentinel_lo=lo,
-                                       is_padding=_padding_mask(M), norm_w=self.norm.weight,
+                                       is_padding=get_moe_padding_mask(M), norm_w=self.norm.weight,
                                        eps=self.norm.variance_epsilon, shared_w=sw, limit=self.limit)
             self.stash = (xn.data_ptr(), tuple(xn.shape), tw, ti)
             self.act = (xn.data_ptr(), tuple(xn.shape), act) if act is not None else None
