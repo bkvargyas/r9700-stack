@@ -10,10 +10,9 @@ register():
   * model classes for Qwen4Exp{ForConditionalGeneration,ForCausalLM,MTP}     models/qwen4_exp.py
   * DFlash/DFlash2 drafters with fp8 attention (context-KV dequant)          models/dflash.py
   * attention backend CUSTOM = TRITON_ATTN + split-KV for spec verify      attn/triton3d.py
-  * one version-gated monkeypatch: MTP k>1 attention-type allowlist          spec/mtp_rocm.py
   * GLM-5.3-Flash on RDNA4: indexer aiter gate + the missing _C top-k ops      models/glm5next.py
   * quantization config "exl3" (ExLlamaV3 packs) + DeepSeek-V4.1 loader glue  quant/exl3.py, quant/exl3_moe.py, models/deepseek_v41_exl3.py
-Only engages on ROCm. R9K_DISABLE=quant,models,mtp turns individual pieces off (R9K_PLATFORM=0 for the platform).
+Only engages on ROCm. R9K_DISABLE=quant,models,attn turns individual pieces off (R9K_PLATFORM=0 for the platform).
 """
 import os
 
@@ -55,10 +54,6 @@ def register() -> None:
         from .attn import triton3d
         triton3d.register()
         done.append("attn:CUSTOM(triton-3d)")
-    if not _disabled("mtp"):
-        from .spec import mtp_rocm
-        if mtp_rocm.patch():
-            done.append("patch:mtp_allowlist")
     if not _disabled("glm5next"):
         from .models import glm5next
         if glm5next.patch():

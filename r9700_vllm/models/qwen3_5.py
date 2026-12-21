@@ -4,7 +4,7 @@ to size the padded mamba page before any layer exists (Platform._align_hybrid_bl
 """
 from __future__ import annotations
 
-from vllm.model_executor.models.qwen3_5 import Qwen3_5ForCausalLM, Qwen3_5ForConditionalGeneration
+from vllm.models.qwen3_5 import Qwen3_5ForCausalLM, Qwen3_5ForConditionalGeneration
 
 from .gdn import onepage_state_dtype_from_config, onepage_state_shape_from_config
 

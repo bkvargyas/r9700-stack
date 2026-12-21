@@ -1,5 +1,5 @@
 # Stock vLLM ROCm 10 nightly + the r9700_vllm plugin (editable; bind-mount the repo over /opt/r9700 to iterate).
-ARG BASE=vllm/vllm-openai-rocm:v0.33.0-rocm100
+ARG BASE=vllm/vllm-openai-rocm:v0.35.0-rocm101@sha256:6735b43d690efc66934ccd55485913b68350de626b832b07cd27f53763256ea7
 FROM ${BASE}
 # exllamav3's compiled extension for gfx1201 (EXL3 trellis kernels: the DeepSeek-V4.1-Flash EXL3 pack). MIT, built from the
 # pinned tag with the image's own hipcc; only the extension is used (exllamav3_ext), so no python deps are pulled.

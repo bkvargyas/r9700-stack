@@ -209,8 +209,9 @@ def rocm_sparse_attn_decode(
 
 
 def sparse_decode_bf16(q, kv, indices, indptr, scale, attn_sink, nope_head_dim, rope_head_dim, out=None,
-                       num_splits=None, inv_rope_positions=None, inv_rope_cos_sin_cache=None) -> torch.Tensor:
-    """Split-K decode over a bf16 KV cache [skv, d] with one ragged segment, through stock's
+                       num_splits=None, inv_rope_positions=None, inv_rope_cos_sin_cache=None,
+                       is_mxfp4=False) -> torch.Tensor:
+    """Split-K decode over a bf16 (or packed mxfp4_mla) KV cache [skv, d] with one ragged segment, through stock's
     `_sparse_attn_decode_ragged_bf16_partial_kernel` + the shared reduce; splits picked as for fp8."""
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse as O
 
@@ -236,7 +237,8 @@ def sparse_decode_bf16(q, kv, indices, indptr, scale, attn_sink, nope_head_dim, 
         q.stride(0), q.stride(1), q.stride(2), kv.stride(0), kv.stride(1),
         part_m.stride(0), part_m.stride(1), part_acc.stride(0), part_acc.stride(1), part_acc.stride(2),
         num_heads, head_dim, kv.shape[0], float(scale),
-        BLOCK_H=_BLOCK_H, BLOCK_D=triton.next_power_of_2(head_dim), BLOCK_K=_BLOCK_K_BF16, NUM_SPLITS=num_splits,
+        IS_MXFP4=is_mxfp4, BLOCK_H=_BLOCK_H, BLOCK_D=triton.next_power_of_2(head_dim), BLOCK_K=_BLOCK_K_BF16,
+        NUM_SPLITS=num_splits,
         num_warps=_warps(num_queries * num_splits * heads_blocks),
     )
     _reduce(part_m, part_l, part_acc, attn_sink, has_sink, out, num_heads, num_splits, nope_head_dim, rope_head_dim,
@@ -248,7 +250,7 @@ _BLOCK_K_BF16 = _env_int("R9K_DSV4_DECODE_BLOCK_K_BF16", 32)
 
 
 def rocm_sparse_attn_decode_bf16(q, kv, scale, head_dim, nope_head_dim, rope_head_dim, attn_sink, output,
-                                 ragged_indices, ragged_indptr, num_splits) -> None:
+                                 ragged_indices, ragged_indptr, num_splits, kv_cache_dtype="auto") -> None:
     """Stock signature (kv [skv, 1, d], writes `output`); the caller's gfx950-tuned `num_splits` is replaced by ours."""
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse as O
 
@@ -257,6 +259,7 @@ def rocm_sparse_attn_decode_bf16(q, kv, scale, head_dim, nope_head_dim, rope_hea
     direct = output.shape[-1] == head_dim
     out = output if direct else torch.empty((q.shape[0], q.shape[1], head_dim), dtype=output.dtype, device=output.device)
     sparse_decode_bf16(q, kv.squeeze(1), ragged_indices, ragged_indptr, scale,
-                       None if attn_sink is None else attn_sink[: q.shape[1]], nope_head_dim, rope_head_dim, out=out)
+                       None if attn_sink is None else attn_sink[: q.shape[1]], nope_head_dim, rope_head_dim, out=out,
+                       is_mxfp4=kv_cache_dtype == "mxfp4_mla")
     if not direct:
         output.copy_(out[..., : output.shape[-1]])
